@@ -1,0 +1,261 @@
+name: Reusable Dual-Viewport Playwright & WCAG 2.2 AA QA
+
+on:
+  workflow_call:
+    inputs:
+      artifact_name:
+        description: "Name of built static site artifact uploaded by CI"
+        type: string
+        default: "web-dist"
+      routes:
+        description: "Comma-separated relative routes to verify (e.g. '/,/about')"
+        type: string
+        default: "/"
+      node_version:
+        description: "Node.js version"
+        type: string
+        default: "22"
+      fail_on_violations:
+        description: "Fail the workflow if hard QA or WCAG 2.2 AA violations are found"
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  qa-playwright-dual:
+    name: Dual-Viewport QA (1440x900 & 393x852 + WCAG 2.2 AA)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Validate inputs
+        env:
+          ARTIFACT_NAME: ${{ inputs.artifact_name }}
+          ROUTES: ${{ inputs.routes }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$ARTIFACT_NAME" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+            echo "::error::Invalid artifact_name."
+            exit 1
+          fi
+          if [[ ! "$ROUTES" =~ ^[a-zA-Z0-9/_.,-]+$ || "$ROUTES" == *".."* ]]; then
+            echo "::error::Invalid routes input."
+            exit 1
+          fi
+
+      - name: Download built static output
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: _qa_site
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Install Playwright & Axe in isolated runner directory
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/qa-runner
+          cd /tmp/qa-runner
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund playwright-core @axe-core/playwright
+          npx playwright-core install chromium --with-deps
+
+      - name: Run dual-viewport Playwright + WCAG 2.2 AA audit
+        env:
+          QA_ROUTES: ${{ inputs.routes }}
+          FAIL_ON_VIOLATIONS: ${{ inputs.fail_on_violations }}
+        run: |
+          set -euo pipefail
+          cat <<'EOF' > /tmp/qa-runner/run-qa.mjs
+          import fs from "node:fs";
+          import http from "node:http";
+          import path from "node:path";
+          import { chromium } from "playwright-core";
+          import AxeBuilder from "@axe-core/playwright";
+
+          const MIME = {
+            ".html": "text/html; charset=utf-8",
+            ".js": "application/javascript; charset=utf-8",
+            ".mjs": "application/javascript; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".json": "application/json; charset=utf-8",
+            ".svg": "image/svg+xml",
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+            ".avif": "image/avif",
+            ".woff2": "font/woff2",
+            ".ico": "image/x-icon",
+            ".txt": "text/plain; charset=utf-8",
+            ".webmanifest": "application/manifest+json; charset=utf-8",
+          };
+
+          function startStaticServer(rootDir) {
+            return new Promise((resolve) => {
+              const server = http.createServer((req, res) => {
+                const urlPath = decodeURIComponent((req.url || "/").split("?")[0]);
+                const safePath = path.normalize(urlPath).replace(/^(\.\.[/\\])+/, "");
+                let candidate = path.join(rootDir, safePath);
+                if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+                  candidate = path.join(candidate, "index.html");
+                }
+                if (!fs.existsSync(candidate) && fs.existsSync(`${candidate}.html`)) {
+                  candidate = `${candidate}.html`;
+                }
+                if (!fs.existsSync(candidate)) {
+                  candidate = path.join(rootDir, "index.html");
+                }
+                if (!candidate.startsWith(rootDir) || !fs.existsSync(candidate)) {
+                  res.writeHead(404);
+                  res.end("Not Found");
+                  return;
+                }
+                const ext = path.extname(candidate).toLowerCase();
+                res.writeHead(200, { "Content-Type": MIME[ext] || "application/octet-stream" });
+                fs.createReadStream(candidate).pipe(res);
+              });
+              server.listen(0, "127.0.0.1", () => {
+                const { port } = server.address();
+                resolve({ server, baseUrl: `http://127.0.0.1:${port}` });
+              });
+            });
+          }
+
+          function domAudit({ checkTouchTargets }) {
+            const isVisible = (el) => {
+              const s = window.getComputedStyle(el);
+              if (s.display === "none" || s.visibility === "hidden" || parseFloat(s.opacity) === 0) return false;
+              const r = el.getBoundingClientRect();
+              return r.width > 0 && r.height > 0;
+            };
+            const overflowPx = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);
+            const orphanedInputs = [];
+            for (const el of document.querySelectorAll('input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]), select, textarea')) {
+              if (!isVisible(el)) continue;
+              const hasLabel = Boolean(
+                (el.id && document.querySelector(`label[for="${CSS.escape(el.id)}"]`)) ||
+                el.closest("label") ||
+                el.getAttribute("aria-label")?.trim() ||
+                el.getAttribute("aria-labelledby")?.trim()
+              );
+              if (!hasLabel) orphanedInputs.push(el.tagName.toLowerCase());
+            }
+            const smallTargets = [];
+            if (checkTouchTargets) {
+              for (const el of document.querySelectorAll('button, a[href], input, select, summary, [role="button"]')) {
+                if (!isVisible(el)) continue;
+                if (el.tagName === "A" && el.closest("p, li")) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width < 24 || r.height < 24) {
+                  smallTargets.push({ tag: el.tagName.toLowerCase(), w: Math.round(r.width), h: Math.round(r.height) });
+                }
+              }
+            }
+            const brokenImages = [];
+            for (const img of document.querySelectorAll("img")) {
+              if (!isVisible(img)) continue;
+              if (!img.complete || img.naturalWidth === 0) brokenImages.push(img.getAttribute("src") || "img");
+            }
+            return { overflowPx, orphanedInputs, smallTargets, brokenImages };
+          }
+
+          const siteDir = path.resolve(process.cwd(), "_qa_site");
+          const outDir = path.resolve(process.cwd(), "_qa_report");
+          fs.mkdirSync(outDir, { recursive: true });
+
+          const routes = (process.env.QA_ROUTES || "/").split(",").map((r) => r.trim()).filter(Boolean);
+          const { server, baseUrl } = await startStaticServer(siteDir);
+          const browser = await chromium.launch({ headless: true });
+
+          const allResults = [];
+          let hardFailureCount = 0;
+
+          try {
+            for (const route of routes) {
+              const slug = route === "/" ? "home" : route.replace(/^\/+|\/+$/g, "").replace(/[^a-zA-Z0-9_-]+/g, "_");
+              for (const vp of [
+                { name: "desktop", width: 1440, height: 900, checkTouchTargets: false },
+                { name: "mobile", width: 393, height: 852, checkTouchTargets: true },
+              ]) {
+                const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
+                const page = await context.newPage();
+                const consoleErrors = [];
+                const pageErrors = [];
+                page.on("console", (m) => { if (m.type() === "error") consoleErrors.push(m.text()); });
+                page.on("pageerror", (e) => pageErrors.push(String(e)));
+
+                const targetUrl = new URL(route, baseUrl).toString();
+                await page.goto(targetUrl, { waitUntil: "networkidle", timeout: 30000 });
+                await page.evaluate(async () => { if (document.fonts?.ready) await document.fonts.ready; });
+                await page.waitForTimeout(300);
+
+                await page.screenshot({ path: path.join(outDir, `${slug}-${vp.name}-fold.png`), fullPage: false });
+                await page.screenshot({ path: path.join(outDir, `${slug}-${vp.name}-full.png`), fullPage: true });
+
+                const dom = await page.evaluate(domAudit, { checkTouchTargets: vp.checkTouchTargets });
+                const axe = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag22aa"]).analyze();
+                const criticalViolations = axe.violations.filter((v) => ["critical", "serious"].includes(v.impact));
+
+                const failures = [];
+                if (pageErrors.length) failures.push(`${pageErrors.length} pageerror(s)`);
+                if (dom.overflowPx > 0) failures.push(`overflow=${dom.overflowPx}px`);
+                if (dom.orphanedInputs.length) failures.push(`${dom.orphanedInputs.length} orphaned input(s)`);
+                if (dom.smallTargets.length) failures.push(`${dom.smallTargets.length} touch target(s) < 24px`);
+                if (dom.brokenImages.length) failures.push(`${dom.brokenImages.length} broken image(s)`);
+                if (criticalViolations.length) failures.push(`${criticalViolations.length} serious/critical WCAG 2.2 AA violation(s)`);
+
+                hardFailureCount += failures.length;
+                allResults.push({
+                  route,
+                  viewport: `${vp.name} (${vp.width}x${vp.height})`,
+                  consoleErrors: consoleErrors.length,
+                  pageErrors: pageErrors.length,
+                  overflowPx: dom.overflowPx,
+                  brokenImages: dom.brokenImages.length,
+                  wcagViolationsTotal: axe.violations.length,
+                  wcagSeriousOrCritical: criticalViolations.length,
+                  failures,
+                  status: failures.length === 0 ? "PASS" : "FAIL",
+                });
+                await context.close();
+              }
+            }
+          } finally {
+            await browser.close();
+            server.close();
+          }
+
+          const lines = [
+            "## Dual-Viewport QA & WCAG 2.2 AA Report",
+            "",
+            "| Route | Viewport | Overflow | Broken Imgs | Page Errors | WCAG (Serious/Crit) | Status |",
+            "| :--- | :--- | :---: | :---: | :---: | :---: | :---: |",
+            ...allResults.map((r) => `| \`${r.route}\` | ${r.viewport} | ${r.overflowPx}px | ${r.brokenImages} | ${r.pageErrors} | ${r.wcagSeriousOrCritical} (${r.wcagViolationsTotal} total) | **${r.status}** |`),
+          ];
+          const md = lines.join("\n") + "\n";
+          fs.writeFileSync(path.join(outDir, "report.json"), JSON.stringify(allResults, null, 2));
+          fs.writeFileSync(path.join(outDir, "report.md"), md);
+          if (process.env.GITHUB_STEP_SUMMARY) {
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);
+          }
+          console.log(md);
+          if (hardFailureCount > 0 && process.env.FAIL_ON_VIOLATIONS === "true") {
+            process.exit(1);
+          }
+          EOF
+          NODE_PATH=/tmp/qa-runner/node_modules node /tmp/qa-runner/run-qa.mjs
+
+      - name: Upload QA screenshots & report artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-dual-viewport-report
+          path: _qa_report
+          retention-days: 7
+          if-no-files-found: warn

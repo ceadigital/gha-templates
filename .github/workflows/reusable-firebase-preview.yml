@@ -1,0 +1,202 @@
+name: Reusable Firebase Hosting PR Preview (Keyless WIF OIDC)
+
+on:
+  workflow_call:
+    inputs:
+      firebase_project:
+        description: "Target Firebase / GCP project ID"
+        type: string
+        required: true
+      hosting_site:
+        description: "Optional Firebase Hosting site ID (for multi-site configs)"
+        type: string
+        default: ""
+      wif_provider:
+        description: "Full GCP Workload Identity Provider resource name"
+        type: string
+        required: true
+      wif_service_account:
+        description: "GCP preview deployer service account email"
+        type: string
+        required: true
+      artifact_name:
+        description: "Artifact name containing built static site files"
+        type: string
+        default: "web-dist"
+      public_dir:
+        description: "Relative directory matching firebase.json hosting.public"
+        type: string
+        default: "dist"
+      channel_expires:
+        description: "Preview channel TTL (e.g. 7d, 14d, 30d)"
+        type: string
+        default: "7d"
+      action:
+        description: "'deploy' or 'delete'"
+        type: string
+        default: "deploy"
+      node_version:
+        description: "Node.js version"
+        type: string
+        default: "22"
+
+permissions: {}
+
+jobs:
+  firebase-preview:
+    name: Firebase Hosting PR Preview (${{ inputs.action }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    steps:
+      - name: Validate preview inputs
+        env:
+          FIREBASE_PROJECT: ${{ inputs.firebase_project }}
+          HOSTING_SITE: ${{ inputs.hosting_site }}
+          PUBLIC_DIR: ${{ inputs.public_dir }}
+          CHANNEL_EXPIRES: ${{ inputs.channel_expires }}
+          ACTION: ${{ inputs.action }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$FIREBASE_PROJECT" =~ ^[a-z0-9-]+$ ]]; then
+            echo "::error::Invalid firebase_project."
+            exit 1
+          fi
+          if [[ -n "$HOSTING_SITE" && ! "$HOSTING_SITE" =~ ^[a-z0-9-]+$ ]]; then
+            echo "::error::Invalid hosting_site."
+            exit 1
+          fi
+          if [[ "$PUBLIC_DIR" == /* || "$PUBLIC_DIR" == *".."* || ! "$PUBLIC_DIR" =~ ^[a-zA-Z0-9._/-]+$ ]]; then
+            echo "::error::Invalid public_dir."
+            exit 1
+          fi
+          if [[ ! "$CHANNEL_EXPIRES" =~ ^[0-9]+[hdm]$ ]]; then
+            echo "::error::Invalid channel_expires."
+            exit 1
+          fi
+          if [[ "$ACTION" != "deploy" && "$ACTION" != "delete" ]]; then
+            echo "::error::Invalid action. Must be 'deploy' or 'delete'."
+            exit 1
+          fi
+          if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "::error::Missing or invalid pull_request number."
+            exit 1
+          fi
+
+      - name: Checkout repository config (firebase.json / .firebaserc)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download built static artifact
+        if: inputs.action == 'deploy'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: ${{ inputs.public_dir }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Authenticate to GCP via Workload Identity Federation (OIDC)
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ inputs.wif_provider }}
+          service_account: ${{ inputs.wif_service_account }}
+          create_credentials_file: true
+          access_token_lifetime: 300s
+
+      - name: Deploy Firebase Hosting preview channel
+        if: inputs.action == 'deploy'
+        id: deploy_preview
+        env:
+          FIREBASE_PROJECT: ${{ inputs.firebase_project }}
+          HOSTING_SITE: ${{ inputs.hosting_site }}
+          CHANNEL_EXPIRES: ${{ inputs.channel_expires }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          CHANNEL_ID="pr-${PR_NUMBER}"
+          ARGS=(hosting:channel:deploy "$CHANNEL_ID" --expires "$CHANNEL_EXPIRES" --project "$FIREBASE_PROJECT" --non-interactive --json)
+          if [[ -n "$HOSTING_SITE" ]]; then
+            ARGS+=(--only "$HOSTING_SITE")
+          fi
+          npx --yes firebase-tools@15.37.0 "${ARGS[@]}" > /tmp/fb-preview.json
+          CHANNEL_ID="$CHANNEL_ID" node -e '
+            const fs = require("node:fs");
+            const data = JSON.parse(fs.readFileSync("/tmp/fb-preview.json", "utf8"));
+            const result = data.result || {};
+            const firstKey = Object.keys(result)[0];
+            const entry = firstKey ? result[firstKey] : {};
+            if (!entry.url) {
+              console.error("No preview URL returned from Firebase CLI.");
+              process.exit(1);
+            }
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `preview_url=${entry.url}\nexpire_time=${entry.expireTime || ""}\nchannel_id=${process.env.CHANNEL_ID || ""}\n`);
+          '
+
+      - name: Delete Firebase Hosting preview channel on PR close
+        if: inputs.action == 'delete'
+        env:
+          FIREBASE_PROJECT: ${{ inputs.firebase_project }}
+          HOSTING_SITE: ${{ inputs.hosting_site }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          CHANNEL_ID="pr-${PR_NUMBER}"
+          ARGS=(hosting:channel:delete "$CHANNEL_ID" --force --project "$FIREBASE_PROJECT" --non-interactive)
+          if [[ -n "$HOSTING_SITE" ]]; then
+            ARGS+=(--site "$HOSTING_SITE")
+          fi
+          npx --yes firebase-tools@15.37.0 "${ARGS[@]}" || true
+
+      - name: Post or update sticky PR preview comment
+        if: inputs.action == 'deploy'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PREVIEW_URL: ${{ steps.deploy_preview.outputs.preview_url }}
+          EXPIRE_TIME: ${{ steps.deploy_preview.outputs.expire_time }}
+          COMMIT_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          script: |
+            const marker = "<!-- firebase-preview-channel-comment -->";
+            const url = process.env.PREVIEW_URL;
+            const expires = process.env.EXPIRE_TIME || "7d";
+            const sha = (process.env.COMMIT_SHA || "").slice(0, 7);
+            const runUrl = process.env.RUN_URL;
+            const body = [
+              marker,
+              "### Firebase Hosting Preview Ready",
+              "",
+              "| Field | Value |",
+              "| :--- | :--- |",
+              `| **Preview URL** | ${url} |`,
+              `| **Commit** | \`${sha}\` |`,
+              `| **Expires** | ${expires} |`,
+              `| **Workflow Run** | [View Logs & QA Artifacts](${runUrl}) |`,
+              "",
+              "_Production is never auto-deployed on merge. After merging to `main`, trigger the manual **Production Deploy** workflow (`workflow_dispatch`) and confirm the target project ID._",
+            ].join("\n");
+
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number,
+              per_page: 100,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }

@@ -1,0 +1,192 @@
+name: Reusable Web CI & Secret Scan
+
+on:
+  workflow_call:
+    inputs:
+      node_version:
+        description: "Node.js version"
+        type: string
+        default: "22"
+      working_dir:
+        description: "Relative working directory inside caller repository"
+        type: string
+        default: "."
+      public_dir:
+        description: "Relative directory containing built static site files to upload"
+        type: string
+        default: "dist"
+      has_package_json:
+        description: "Whether the repository root/working_dir uses package.json"
+        type: boolean
+        default: true
+      build_command:
+        description: "Build npm script (e.g. 'npm run build'); leave empty for static sites"
+        type: string
+        default: "npm run build"
+      lint_command:
+        description: "Optional lint npm script (e.g. 'npm run lint')"
+        type: string
+        default: ""
+      test_command:
+        description: "Optional test npm script (e.g. 'npm test')"
+        type: string
+        default: ""
+      functions_dir:
+        description: "Optional relative path to Cloud Functions directory to install & test"
+        type: string
+        default: ""
+      run_rules_tests:
+        description: "Whether to run 'npm run test:rules' via Firebase Firestore emulator"
+        type: boolean
+        default: false
+      upload_artifact_name:
+        description: "Artifact name for built public output"
+        type: string
+        default: "web-dist"
+
+permissions: {}
+
+jobs:
+  ci-quality:
+    name: Secret Scan, Build & Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate workflow inputs
+        env:
+          WORKING_DIR: ${{ inputs.working_dir }}
+          PUBLIC_DIR: ${{ inputs.public_dir }}
+          FUNCTIONS_DIR: ${{ inputs.functions_dir }}
+          BUILD_CMD: ${{ inputs.build_command }}
+          LINT_CMD: ${{ inputs.lint_command }}
+          TEST_CMD: ${{ inputs.test_command }}
+          ARTIFACT_NAME: ${{ inputs.upload_artifact_name }}
+        run: |
+          set -euo pipefail
+          check_rel_path() {
+            local val="$1"
+            local label="$2"
+            if [[ -z "$val" ]]; then return 0; fi
+            if [[ "$val" == /* || "$val" == *".."* || ! "$val" =~ ^[a-zA-Z0-9._/-]+$ ]]; then
+              echo "::error::Invalid $label path."
+              exit 1
+            fi
+          }
+          check_npm_cmd() {
+            local cmd="$1"
+            local label="$2"
+            if [[ -z "$cmd" ]]; then return 0; fi
+            if [[ ! "$cmd" =~ ^npm[[:space:]]+(test|run[[:space:]][a-zA-Z0-9:_-]+)$ ]]; then
+              echo "::error::Invalid $label command. Only 'npm test' or 'npm run <script>' is allowed."
+              exit 1
+            fi
+          }
+          check_rel_path "$WORKING_DIR" "working_dir"
+          check_rel_path "$PUBLIC_DIR" "public_dir"
+          check_rel_path "$FUNCTIONS_DIR" "functions_dir"
+          check_npm_cmd "$BUILD_CMD" "build_command"
+          check_npm_cmd "$LINT_CMD" "lint_command"
+          check_npm_cmd "$TEST_CMD" "test_command"
+          if [[ ! "$ARTIFACT_NAME" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+            echo "::error::Invalid upload_artifact_name."
+            exit 1
+          fi
+
+      - name: Secret scan (Gitleaks CLI v8.30.1, SHA-256 verified)
+        run: |
+          set -euo pipefail
+          GITLEAKS_VER="8.30.1"
+          GITLEAKS_SHA256="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VER}/gitleaks_${GITLEAKS_VER}_linux_x64.tar.gz" -o "$TMP_DIR/gitleaks.tar.gz"
+          echo "${GITLEAKS_SHA256}  $TMP_DIR/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$TMP_DIR/gitleaks.tar.gz" -C "$TMP_DIR" gitleaks
+          "$TMP_DIR/gitleaks" detect --source . --no-banner --redact --verbose
+
+      - name: Setup Node.js
+        if: inputs.has_package_json || inputs.functions_dir != ''
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Install, lint, test, and build web app
+        if: inputs.has_package_json
+        env:
+          WORKING_DIR: ${{ inputs.working_dir }}
+          BUILD_CMD: ${{ inputs.build_command }}
+          LINT_CMD: ${{ inputs.lint_command }}
+          TEST_CMD: ${{ inputs.test_command }}
+        run: |
+          set -euo pipefail
+          cd "$WORKING_DIR"
+          if [[ -f package-lock.json ]]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+          if [[ -n "$LINT_CMD" ]]; then
+            $LINT_CMD
+          fi
+          if [[ -n "$TEST_CMD" ]]; then
+            $TEST_CMD
+          fi
+          if [[ -n "$BUILD_CMD" ]]; then
+            $BUILD_CMD
+          fi
+
+      - name: Run Cloud Functions tests
+        if: inputs.functions_dir != ''
+        env:
+          FUNCTIONS_DIR: ${{ inputs.functions_dir }}
+        run: |
+          set -euo pipefail
+          cd "$FUNCTIONS_DIR"
+          if [[ -f package-lock.json ]]; then
+            npm ci
+          elif [[ -f package.json ]]; then
+            npm install --no-audit --no-fund
+          fi
+          if node -e 'const p=require("./package.json"); process.exit(p.scripts && p.scripts.test ? 0 : 1)'; then
+            npm test
+          fi
+
+      - name: Run Firestore security rules unit tests
+        if: inputs.run_rules_tests
+        env:
+          WORKING_DIR: ${{ inputs.working_dir }}
+        run: |
+          set -euo pipefail
+          npm install -g firebase-tools@15.37.0
+          cd "$WORKING_DIR"
+          npm run test:rules
+
+      - name: Verify public output directory exists
+        env:
+          WORKING_DIR: ${{ inputs.working_dir }}
+          PUBLIC_DIR: ${{ inputs.public_dir }}
+        run: |
+          set -euo pipefail
+          TARGET="$WORKING_DIR/$PUBLIC_DIR"
+          if [[ ! -d "$TARGET" ]]; then
+            echo "::error::Expected static output directory '$TARGET' does not exist."
+            exit 1
+          fi
+          echo "artifact_path=$TARGET" >> "$GITHUB_OUTPUT"
+        id: resolve_output
+
+      - name: Upload built static output artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.upload_artifact_name }}
+          path: ${{ steps.resolve_output.outputs.artifact_path }}
+          retention-days: 3
+          if-no-files-found: error

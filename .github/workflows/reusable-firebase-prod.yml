@@ -1,0 +1,216 @@
+name: Reusable Firebase Production Deploy ($0 HITL Gate + WIF OIDC)
+
+on:
+  workflow_call:
+    inputs:
+      firebase_project:
+        description: "Target Firebase / GCP project ID"
+        type: string
+        required: true
+      hosting_site:
+        description: "Optional Firebase Hosting site ID"
+        type: string
+        default: ""
+      wif_provider:
+        description: "Full GCP Workload Identity Provider resource name"
+        type: string
+        required: true
+      wif_service_account:
+        description: "GCP production deployer service account email (locked to main + workflow_dispatch)"
+        type: string
+        required: true
+      confirm_target:
+        description: "Operator HITL confirmation: must exactly match firebase_project"
+        type: string
+        required: true
+      allowed_actor:
+        description: "GitHub username permitted to approve/trigger production deploy"
+        type: string
+        required: true
+      allowed_ref:
+        description: "Required Git ref for production deployment"
+        type: string
+        default: "refs/heads/main"
+      has_package_json:
+        description: "Whether to run npm install and build_command before deploy"
+        type: boolean
+        default: true
+      build_command:
+        description: "Build command (only 'npm run <script>' allowed)"
+        type: string
+        default: "npm run build"
+      deploy_targets:
+        description: "Allowlisted Firebase deploy targets (default: hosting)"
+        type: string
+        default: "hosting"
+      live_smoke_url:
+        description: "Optional https:// URL to verify HTTP 200 after production deploy"
+        type: string
+        default: ""
+      node_version:
+        description: "Node.js version"
+        type: string
+        default: "22"
+
+permissions: {}
+
+jobs:
+  firebase-prod-deploy:
+    name: Production Deploy (HITL-Gated)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Enforce $0 HITL production gate (event, ref, actor, typed target confirmation)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CURRENT_REF: ${{ github.ref }}
+          ALLOWED_REF: ${{ inputs.allowed_ref }}
+          CURRENT_ACTOR: ${{ github.actor }}
+          ALLOWED_ACTOR: ${{ inputs.allowed_actor }}
+          FIREBASE_PROJECT: ${{ inputs.firebase_project }}
+          CONFIRM_TARGET: ${{ inputs.confirm_target }}
+          HOSTING_SITE: ${{ inputs.hosting_site }}
+          DEPLOY_TARGETS: ${{ inputs.deploy_targets }}
+          BUILD_CMD: ${{ inputs.build_command }}
+          LIVE_SMOKE_URL: ${{ inputs.live_smoke_url }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "workflow_dispatch" ]]; then
+            echo "::error::Production deploys require explicit manual workflow_dispatch."
+            exit 1
+          fi
+          if [[ "$CURRENT_REF" != "$ALLOWED_REF" ]]; then
+            echo "::error::Production deploys are restricted to '$ALLOWED_REF' (got '$CURRENT_REF')."
+            exit 1
+          fi
+          if [[ "${CURRENT_ACTOR,,}" != "${ALLOWED_ACTOR,,}" ]]; then
+            echo "::error::Actor '$CURRENT_ACTOR' is not in allowed_actor."
+            exit 1
+          fi
+          if [[ ! "$FIREBASE_PROJECT" =~ ^[a-z0-9-]+$ ]]; then
+            echo "::error::Invalid firebase_project."
+            exit 1
+          fi
+          if [[ "$CONFIRM_TARGET" != "$FIREBASE_PROJECT" ]]; then
+            echo "::error::HITL confirmation failed: confirm_target did not match firebase_project."
+            exit 1
+          fi
+          if [[ -n "$HOSTING_SITE" && ! "$HOSTING_SITE" =~ ^[a-z0-9-]+$ ]]; then
+            echo "::error::Invalid hosting_site."
+            exit 1
+          fi
+          case "$DEPLOY_TARGETS" in
+            hosting|hosting,firestore:rules|hosting,storage|hosting,firestore:rules,storage)
+              ;;
+            *)
+              echo "::error::deploy_targets must be one of: hosting, hosting,firestore:rules, hosting,storage, hosting,firestore:rules,storage."
+              exit 1
+              ;;
+          esac
+          if [[ -n "$BUILD_CMD" && ! "$BUILD_CMD" =~ ^npm[[:space:]]+run[[:space:]][a-zA-Z0-9:_-]+$ ]]; then
+            echo "::error::Invalid build_command."
+            exit 1
+          fi
+          if [[ -n "$LIVE_SMOKE_URL" && ! "$LIVE_SMOKE_URL" =~ ^https://[a-zA-Z0-9._:/-]+$ ]]; then
+            echo "::error::Invalid live_smoke_url."
+            exit 1
+          fi
+          echo "HITL production gate PASSED for actor=$CURRENT_ACTOR ref=$CURRENT_REF target=$FIREBASE_PROJECT"
+
+      - name: Checkout main branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Secret scan (Gitleaks CLI v8.30.1, SHA-256 verified)
+        run: |
+          set -euo pipefail
+          GITLEAKS_VER="8.30.1"
+          GITLEAKS_SHA256="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VER}/gitleaks_${GITLEAKS_VER}_linux_x64.tar.gz" -o "$TMP_DIR/gitleaks.tar.gz"
+          echo "${GITLEAKS_SHA256}  $TMP_DIR/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$TMP_DIR/gitleaks.tar.gz" -C "$TMP_DIR" gitleaks
+          "$TMP_DIR/gitleaks" detect --source . --no-banner --redact --verbose
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Install & build production bundle
+        if: inputs.has_package_json
+        env:
+          BUILD_CMD: ${{ inputs.build_command }}
+        run: |
+          set -euo pipefail
+          if [[ -f package-lock.json ]]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+          if [[ -n "$BUILD_CMD" ]]; then
+            $BUILD_CMD
+          fi
+
+      - name: Authenticate to GCP Production SA via WIF OIDC
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ inputs.wif_provider }}
+          service_account: ${{ inputs.wif_service_account }}
+          create_credentials_file: true
+          access_token_lifetime: 300s
+
+      - name: Deploy to Firebase production
+        env:
+          FIREBASE_PROJECT: ${{ inputs.firebase_project }}
+          HOSTING_SITE: ${{ inputs.hosting_site }}
+          DEPLOY_TARGETS: ${{ inputs.deploy_targets }}
+        run: |
+          set -euo pipefail
+          ONLY_ARG="$DEPLOY_TARGETS"
+          if [[ -n "$HOSTING_SITE" && "$DEPLOY_TARGETS" == "hosting" ]]; then
+            ONLY_ARG="hosting:${HOSTING_SITE}"
+          fi
+          npx --yes firebase-tools@15.37.0 deploy --only "$ONLY_ARG" --project "$FIREBASE_PROJECT" --non-interactive
+
+      - name: Post-deploy HTTP 200 smoke check
+        if: inputs.live_smoke_url != ''
+        env:
+          LIVE_SMOKE_URL: ${{ inputs.live_smoke_url }}
+        run: |
+          set -euo pipefail
+          STATUS_CODE="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "$LIVE_SMOKE_URL")"
+          echo "Smoke check $LIVE_SMOKE_URL -> HTTP $STATUS_CODE"
+          if [[ "$STATUS_CODE" != "200" ]]; then
+            echo "::error::Expected HTTP 200 from live site, got $STATUS_CODE"
+            exit 1
+          fi
+
+      - name: Write deployment audit receipt
+        env:
+          FIREBASE_PROJECT: ${{ inputs.firebase_project }}
+          DEPLOY_TARGETS: ${{ inputs.deploy_targets }}
+          COMMIT_SHA: ${{ github.sha }}
+          ACTOR: ${{ github.actor }}
+          LIVE_SMOKE_URL: ${{ inputs.live_smoke_url }}
+        run: |
+          {
+            echo "## Production Deployment Receipt"
+            echo ""
+            echo "| Field | Value |"
+            echo "| :--- | :--- |"
+            echo "| **Target Project** | \`$FIREBASE_PROJECT\` |"
+            echo "| **Targets** | \`$DEPLOY_TARGETS\` |"
+            echo "| **Commit SHA** | \`$COMMIT_SHA\` |"
+            echo "| **Approved By** | \`@$ACTOR\` |"
+            if [[ -n "$LIVE_SMOKE_URL" ]]; then
+              echo "| **Smoke Check URL** | $LIVE_SMOKE_URL (HTTP 200) |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
